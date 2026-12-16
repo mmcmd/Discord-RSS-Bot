@@ -32,7 +32,14 @@ from rssbot.models import (
     PauseReason,
 )
 from rssbot.ports import DeliveryOutcome, FetchError, FetchResult
-from rssbot.scheduler import HOLD_OFF_S, LOG_KEEP_S, STARTED_KEY, Scheduler, SystemClock
+from rssbot.scheduler import (
+    HOLD_OFF_S,
+    LOG_KEEP_S,
+    SEEN_KEEP_S,
+    STARTED_KEY,
+    Scheduler,
+    SystemClock,
+)
 
 D = DeliveryOutcome
 SEEN, DELIVERED, PENDING, SKIPPED = (
@@ -333,6 +340,7 @@ def make() -> Iterator[Callable[..., Bench]]:
 
 
 def item(key: str, published: int | None = None, **fields: Any) -> Item:
+    """An Item. `published` counts seconds from START, so that small numbers are recent."""
     values: dict[str, Any] = {
         "key": key,
         "title": key,
@@ -340,7 +348,7 @@ def item(key: str, published: int | None = None, **fields: Any) -> Item:
         "summary": "",
         "content": "",
         "author": "",
-        "published": published,
+        "published": None if published is None else START + published,
         "categories": (),
         "image": "",
     }
@@ -463,6 +471,44 @@ async def test_a_feed_whose_seen_items_were_all_removed_starts_over(make):
 
     assert bench.deliverer.attempts == []
     assert bench.status(feed, "a") is SEEN and bench.status(feed, "b") is SEEN
+
+
+async def test_an_old_item_the_source_lists_again_after_it_was_forgotten_is_not_posted(make):
+    bench = make()
+    latest, old = item("latest", 0), item("old", -365 * DAY)
+    feed = await bench.started("news", latest, old)
+    listing = bench.sources.listings[feed.url]
+    bench.sources.listings[feed.url] = dataclasses.replace(listing, items=(latest,))
+    bench.clock.t += SEEN_KEEP_S + DAY
+    bench.wait(feed)
+    await bench.scheduler.tick()
+    assert bench.status(feed, "old") is None  # dropped by the source long enough to be forgotten
+
+    bench.sources.listings[feed.url] = dataclasses.replace(listing, items=(latest, old))
+    bench.wait(feed)
+    await bench.scheduler.tick()
+
+    assert bench.deliverer.attempts == []
+    assert bench.status(feed, "old") is SEEN
+    assert bench.feed(feed).skipped_count == 0  # not a delivery that was given up
+
+
+async def test_only_new_items_dated_before_the_seen_horizon_are_held_back(make):
+    bench = make()
+    feed = await bench.started("news", item("a", 0))
+    horizon = bench.clock.t - SEEN_KEEP_S - START  # as an offset for item()
+    bench.publish(
+        feed,
+        item("fresh", 10),
+        item("undated"),
+        item("at-horizon", horizon),
+        item("past-horizon", horizon - 1),
+    )
+
+    await bench.scheduler.tick()
+
+    assert sorted(bench.deliverer.posted) == ["at-horizon", "fresh", "undated"]
+    assert bench.status(feed, "past-horizon") is SEEN
 
 
 # -- Filters and Catch-up --
@@ -2412,7 +2458,7 @@ async def test_a_page_that_hangs_is_given_up_on_and_the_item_still_posts(make):
 async def test_pages_are_fetched_at_most_ten_at_a_time(make):
     bench = make()
     feed = await bench.started("a", item("old"))
-    new = [item(f"n{i}", published=START + i) for i in range(CATCH_UP_LIMIT)]
+    new = [item(f"n{i}", published=i) for i in range(CATCH_UP_LIMIT)]
     bench.publish(feed, *new)
     bench.sources.delay = 0.01
     bench.wait(feed)
