@@ -139,6 +139,11 @@ def _asked_wait(error: FetchError) -> int:
     return math.ceil(seconds) if math.isfinite(seconds) and seconds > 0 else 0
 
 
+def _dated_before(item: Item, when: int) -> bool:
+    """Whether the Item gives a date and it is before `when`. An undated Item is not."""
+    return isinstance(item.published, int) and item.published < when
+
+
 def _places(items: Sequence[Item]) -> dict[str, int]:
     """Each Item's place from the newest (0) to the oldest, by key.
 
@@ -549,9 +554,18 @@ class Scheduler:
         if not new and not retries:
             return []
 
+        # An Item dated before the Seen items' horizon may be one that the source dropped,
+        # that was forgotten, and that the source lists again: some sources rebuild their
+        # listing and bring back old Items. It is recorded, not posted (docs/adr/0006).
+        horizon = now - SEEN_KEEP_S
+        stale = [item for item in new if _dated_before(item, horizon)]
+        if stale:
+            log.info("item.too_old feed=%s name=%s count=%d", feed.id, quote(feed.name), len(stale))
+            new = [item for item in new if not _dated_before(item, horizon)]
+
         filters = self._db.list_filters(feed.id) if new else []
         wanted: list[Item] = []
-        settled: list[tuple[str, ItemStatus]] = []  # recorded without being posted
+        settled: list[tuple[str, ItemStatus]] = [(item.key, ItemStatus.SEEN) for item in stale]
         for item in new:
             if self._wanted(feed, item, filters):
                 wanted.append(item)
